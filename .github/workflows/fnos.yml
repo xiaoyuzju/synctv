@@ -15,7 +15,7 @@ permissions:
 env:
   IMAGE: ghcr.io/xiaoyuzju/synctv-fnos
   # Update this pin to release a new frontend together with the backend.
-  WEB_SHA: a9929625d5f599b9174d77648ab7f31e9bf904ab
+  WEB_SHA: 615b740ce55aaee9c6d14948343920a1befada18
 
 jobs:
   publish:
@@ -45,7 +45,10 @@ jobs:
         working-directory: client
         run: |
           flutter pub get
-          flutter test --no-pub test/fnos_playback_test.dart
+          flutter test --no-pub test/fnos_playback_test.dart test/l10n/room_permission_labels_test.dart \
+            test/features/room/presentation/models/room_ui_capabilities_test.dart \
+            test/features/room/presentation/widgets/member_permission_dialog_test.dart \
+            test/features/room/presentation/playlist_selection_interaction_test.dart
           flutter build web --no-pub --release --no-web-resources-cdn --wasm --no-wasm-dry-run
           test -s build/web/main.dart.wasm
           sha256sum build/web/main.dart.wasm

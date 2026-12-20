@@ -199,6 +199,8 @@ impl RoomMemberPermissionBits {
     pub const VIEW_CHAT_HISTORY: u64 = 1 << 4;
     pub const USE_VOICE_CHAT: u64 = 1 << 5;
     pub const USE_P2P_MEDIA: u64 = 1 << 6;
+    pub const CONTROL_PLAYBACK_STATE: u64 = 1 << 10;
+    pub const NAVIGATE_PLAYBACK: u64 = 1 << 11;
 
     pub const ALL: u64 = Self::SEND_CHAT_MESSAGES
         | Self::MANAGE_OWN_MEDIA
@@ -206,7 +208,9 @@ impl RoomMemberPermissionBits {
         | Self::VIEW_MEMBERS
         | Self::VIEW_CHAT_HISTORY
         | Self::USE_VOICE_CHAT
-        | Self::USE_P2P_MEDIA;
+        | Self::USE_P2P_MEDIA
+        | Self::CONTROL_PLAYBACK_STATE
+        | Self::NAVIGATE_PLAYBACK;
 
     pub const DEFAULT: u64 = Self::ALL;
 
@@ -219,6 +223,8 @@ impl RoomMemberPermissionBits {
         ("view_chat_history", Self::VIEW_CHAT_HISTORY),
         ("use_voice_chat", Self::USE_VOICE_CHAT),
         ("use_p2p_media", Self::USE_P2P_MEDIA),
+        ("control_playback_state", Self::CONTROL_PLAYBACK_STATE),
+        ("navigate_playback", Self::NAVIGATE_PLAYBACK),
     ];
 
     #[cfg_attr(verus_only, verus_spec(result => ensures
@@ -271,6 +277,14 @@ impl RoomMemberPermissionBits {
             bits,
             Self::USE_P2P_MEDIA,
             RoomAdminPermissionBits::USE_P2P_MEDIA,
+        ) | map_bit(
+            bits,
+            Self::CONTROL_PLAYBACK_STATE,
+            RoomAdminPermissionBits::CONTROL_PLAYBACK_STATE,
+        ) | map_bit(
+            bits,
+            Self::NAVIGATE_PLAYBACK,
+            RoomAdminPermissionBits::NAVIGATE_PLAYBACK,
         )
     }
 
@@ -306,6 +320,14 @@ impl RoomMemberPermissionBits {
             permissions,
             RoomAdminPermissionBits::USE_P2P_MEDIA,
             Self::USE_P2P_MEDIA,
+        ) | map_bit(
+            permissions,
+            RoomAdminPermissionBits::CONTROL_PLAYBACK_STATE,
+            Self::CONTROL_PLAYBACK_STATE,
+        ) | map_bit(
+            permissions,
+            RoomAdminPermissionBits::NAVIGATE_PLAYBACK,
+            Self::NAVIGATE_PLAYBACK,
         )
     }
 }
@@ -732,7 +754,7 @@ verus! {
     proof fn member_projection(bits: u64)
         by(bit_vector)
         ensures
-            RoomMemberPermissionBits::to_permissions(bits) == ((bits & 0x3f) | ((bits & 0x40) << 14)),
+            RoomMemberPermissionBits::to_permissions(bits) == ((bits & 0xc3f) | ((bits & 0x40) << 14)),
             RoomMemberPermissionBits::from_permissions(RoomMemberPermissionBits::to_permissions(bits))
                 == bits & RoomMemberPermissionBits::ALL,
             RoomMemberPermissionBits::to_permissions(bits) & !RoomAdminPermissionBits::ALL == 0,
@@ -947,6 +969,32 @@ mod tests {
         let guest_perms = Role::Guest.permissions();
         assert!(!guest_perms.has(crate::models::RoomPermission::BROWSE_LIBRARY));
         assert!(!guest_perms.has(crate::models::RoomPermission::MANAGE_OWN_MEDIA));
+    }
+
+    #[test]
+    fn members_can_control_and_navigate_without_moderation_rights() {
+        let member = Role::Member.permissions();
+        let playback = RoomAdminPermissionBits::CONTROL_PLAYBACK_STATE
+            | RoomAdminPermissionBits::NAVIGATE_PLAYBACK;
+        assert_eq!(member.0 & playback, playback);
+        assert_eq!(Role::Guest.permissions().0 & playback, 0);
+        // Preserve all seven original member permissions and add only playback.
+        assert_eq!(
+            member.0,
+            RoomMemberPermissionBits::to_permissions(0x7f) | playback
+        );
+        for flag in [
+            RoomAdminPermissionBits::CONTROL_PLAYBACK_STATE,
+            RoomAdminPermissionBits::NAVIGATE_PLAYBACK,
+        ] {
+            let local = RoomMemberPermissionBits::from_permissions(flag);
+            assert_eq!(RoomMemberPermissionBits::to_permissions(local), flag);
+            assert_eq!(
+                Role::Member.effective_bits(member.0, 0, local, 0, 0),
+                member.0 & !flag
+            );
+            assert_eq!(Role::Member.effective_bits(0, local, 0, 0, 0), flag);
+        }
     }
 
     #[test]

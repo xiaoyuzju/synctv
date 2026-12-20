@@ -13,9 +13,6 @@ impl StreamMessageHandler {
         update: &synctv_proto::client::UpdatePlaybackRequest,
     ) -> Result<(), String> {
         crate::impls::validate_proto_request(update).map_err(|error| error.to_string())?;
-        self.check_realtime_permission(RoomPermission::CONTROL_PLAYBACK_STATE)
-            .await
-            .map_err(|e| e.to_string())?;
         if self.principal.is_guest() {
             return Err("Guests cannot control playback".to_string());
         }
@@ -30,6 +27,14 @@ impl StreamMessageHandler {
             &self.public_id_codec,
         )
         .map_err(|error| error.to_string())?;
+        let reset = target.media_id.is_none() && target.playlist_id.is_none();
+        self.check_realtime_permission(if reset {
+            RoomPermission::CONTROL_PLAYBACK_STATE
+        } else {
+            RoomPermission::NAVIGATE_PLAYBACK
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         let previous_state = self
             .room_service
             .playback_service()
@@ -44,7 +49,7 @@ impl StreamMessageHandler {
             PlaybackFanoutActor::new(user_id, &self.username)
                 .with_client_operation_id(update.client_operation_id.as_deref()),
         );
-        let state = if target.media_id.is_none() && target.playlist_id.is_none() {
+        let state = if reset {
             self.room_service
                 .playback_service()
                 .reset_with_outbox(
