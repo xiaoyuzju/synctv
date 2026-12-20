@@ -1,5 +1,5 @@
 use futures::StreamExt;
-use synctv_core::provider::ExecutionControl;
+use synctv_core::provider::{ExecutionControl, PlaybackTransportAction};
 use synctv_core::service::FnosPlaybackProviderService;
 use synctv_proto::playback_provider::fnos::{
     FnosImageResourceResponse, FnosResourceResponse, FnosSegmentResponse, FnosSubtitleResponse,
@@ -58,25 +58,34 @@ pub async fn get_fnos_resource(
         },
     )
     .await?;
-    let action = deps
-        .playback_provider_service
-        .resource_action(
+    let resource = |expired_url| {
+        deps.playback_provider_service.resource_action(
             &req.version,
             &req.mode_name,
             req.media_index as usize,
+            req.burn_subtitle,
+            expired_url,
             req.range.as_deref(),
-            store,
+            store.clone(),
             deps.request_control,
         )
-        .await
-        .map_err(ApiError::from)?;
+    };
+    let action = resource(None).await.map_err(ApiError::from)?;
     let segment_base = playback_provider_route_base(&req.rid, PROVIDER, &req.version, "segments");
-    let stream = playback_transport_action_to_chunk_stream(
-        deps.chunk_deps_with_hls(&segment_base, &claims),
-        action,
-        req.head,
-    )
-    .await?;
+    let transport = deps.chunk_deps_with_hls(&segment_base, &claims);
+    let stream = if let PlaybackTransportAction::M3u8Rewrite { url, headers } = action {
+        let response = super::common::fetch_manifest(&transport, &url, &headers, req.head).await?;
+        if response.status() == reqwest::StatusCode::GONE {
+            // FNOS can acknowledge transcodeStatis after evicting the HLS files.
+            // Retry once, keeping the verified movie, quality, audio and subtitle.
+            let renewed = resource(Some(url.as_str())).await.map_err(ApiError::from)?;
+            playback_transport_action_to_chunk_stream(transport, renewed, req.head).await?
+        } else {
+            super::common::rewrite_manifest_response(transport, response, None, req.head).await?
+        }
+    } else {
+        playback_transport_action_to_chunk_stream(transport, action, req.head).await?
+    };
     Ok(Box::pin(stream.map(|chunk| {
         chunk.map(|chunk| FnosResourceResponse { chunk: Some(chunk) })
     })))

@@ -1078,6 +1078,8 @@ impl FnosPlaybackProviderService {
         version: &str,
         mode_name: &str,
         media_index: usize,
+        burn_subtitle: Option<u32>,
+        expired_url: Option<&str>,
         range: Option<&str>,
         store: Arc<dyn ProviderStore>,
         request_control: Option<&ExecutionControl>,
@@ -1085,18 +1087,22 @@ impl FnosPlaybackProviderService {
         self.runtime
             .providers
             .fnos
-            .get_resource(crate::provider::StatefulPlaybackResourceRequest {
-                store: Some(&store),
-                session_repo: &self
-                    .runtime
-                    .playback_transport_services
-                    .playback_session_repo,
-                version,
-                mode_name,
-                media_index,
-                request_context: request_control,
-                range_header: range,
-            })
+            .get_resource(
+                crate::provider::StatefulPlaybackResourceRequest {
+                    store: Some(&store),
+                    session_repo: &self
+                        .runtime
+                        .playback_transport_services
+                        .playback_session_repo,
+                    version,
+                    mode_name,
+                    media_index,
+                    request_context: request_control,
+                    range_header: range,
+                },
+                burn_subtitle,
+                expired_url,
+            )
             .await
     }
 

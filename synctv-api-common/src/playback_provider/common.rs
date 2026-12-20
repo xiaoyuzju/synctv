@@ -1090,21 +1090,39 @@ async fn m3u8_rewrite_to_chunk_stream(
     source_url: Option<String>,
     head: bool,
 ) -> Result<PlaybackProviderChunkStream, ApiError> {
+    let response = fetch_manifest(&deps, &url, &headers, head).await?;
+    rewrite_manifest_response(deps, response, source_url, head).await
+}
+
+pub(super) async fn fetch_manifest(
+    deps: &PlaybackTransportExecutorDeps<'_>,
+    url: &str,
+    headers: &std::collections::HashMap<String, String>,
+    head: bool,
+) -> Result<reqwest::Response, ApiError> {
+    let method = if head {
+        reqwest::Method::HEAD
+    } else {
+        reqwest::Method::GET
+    };
+    send_playback_provider_request(deps, method, url, headers, None)
+        .await
+        .map_err(|error| map_proxy_execution_error(&error))
+}
+
+pub(super) async fn rewrite_manifest_response(
+    deps: PlaybackTransportExecutorDeps<'_>,
+    response: reqwest::Response,
+    source_url: Option<String>,
+    head: bool,
+) -> Result<PlaybackProviderChunkStream, ApiError> {
     if head {
-        let response =
-            send_playback_provider_request(&deps, reqwest::Method::HEAD, &url, &headers, None)
-                .await
-                .map_err(|error| map_proxy_execution_error(&error))?;
         return Ok(response_to_chunk_stream_with_cache_control(
             response,
             true,
             HLS_MANIFEST_CACHE_CONTROL,
         ));
     }
-    let response =
-        send_playback_provider_request(&deps, reqwest::Method::GET, &url, &headers, None)
-            .await
-            .map_err(|error| map_proxy_execution_error(&error))?;
     let status = response.status();
     if !status.is_success() {
         if matches!(status.as_u16(), 401 | 403) {
@@ -1147,10 +1165,12 @@ async fn m3u8_rewrite_to_chunk_stream(
     })?;
     let rewrite_fetch_url = manifest_fetch_url.clone();
     let rewrite_source_url = manifest_source_url.clone();
-    let rewritten = synctv_proxy::rewrite_m3u8_with_typed_url_mapper(
+    let rewritten = synctv_proxy::rewrite_m3u8_with_limit_and_mapper(
         manifest,
         &manifest_source_url,
         hls_rewrite.segment_base,
+        (hls_rewrite.claims.provider == "fnos" && manifest.contains("#EXT-X-ENDLIST"))
+            .then_some(8192),
         move |segment_base, target_url, kind| {
             let target_url =
                 stable_hls_rewrite_target(&rewrite_fetch_url, &rewrite_source_url, target_url);
@@ -1328,11 +1348,12 @@ async fn fetch_and_forward_candidates_to_chunk_stream(
 }
 
 fn proxy_candidate_error_allows_failover(error: &anyhow::Error) -> bool {
+    // A policy rejection applies to one URL. Each subsequent candidate goes
+    // through the same guarded proxy, including DNS and redirect validation.
     !matches!(
         synctv_proxy::proxy_error_kind(error),
         Some(
             synctv_proxy::ProxyErrorKind::Cancelled
-                | synctv_proxy::ProxyErrorKind::Ssrf
                 | synctv_proxy::ProxyErrorKind::RangeNotSatisfiable
                 | synctv_proxy::ProxyErrorKind::InvalidRequest
         )
@@ -2761,6 +2782,8 @@ mod tests {
         };
         let action = PlaybackTransportAction::FetchAndForwardCandidates {
             urls: vec![
+                // A denied CDN must never be contacted, but the next CDN is checked separately.
+                "http://127.0.0.1/denied.mp4".to_string(),
                 mock_public_url(&mock_server, "/primary.mp4"),
                 mock_public_url(&mock_server, "/backup.mp4"),
             ],

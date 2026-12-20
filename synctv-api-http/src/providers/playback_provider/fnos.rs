@@ -132,9 +132,23 @@ async fn fnos_resource(
     query_string: String,
     method: Method,
 ) -> AppResult<axum::response::Response> {
-    let (sig, uid, rid, exp) = signed_query_fields(&query_string, &path.room_id)
-        .map_err(crate::http::error::map_api_error)?;
+    let burn_subtitle = url::form_urlencoded::parse(query_string.as_bytes())
+        .find(|(key, _)| key == "burnSubtitle")
+        .map(|(_, value)| value.parse::<u32>())
+        .transpose()
+        .map_err(|_| {
+            crate::http::error::map_api_error(synctv_api_common::impls::ApiError::InvalidInput(
+                "Invalid FNOS subtitle index".into(),
+            ))
+        })?;
+    let (sig, uid, rid, exp) = super::transport::signed_query_fields_with_resource_params(
+        &query_string,
+        &path.room_id,
+        &["burnSubtitle"],
+    )
+    .map_err(crate::http::error::map_api_error)?;
     let req = GetFnosResourceRequest {
+        burn_subtitle,
         version: path.version,
         mode_name: path.mode_name,
         media_index: path.media_index,

@@ -1547,6 +1547,8 @@ pub enum PlaybackEmbySubtitle {
 )]
 pub enum PlaybackFnosSubtitle {
     Direct {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        embedded_index: Option<u32>,
         url: String,
         #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
         headers: std::collections::HashMap<String, String>,
@@ -1558,6 +1560,8 @@ pub enum PlaybackFnosSubtitle {
         expires_at: i64,
         mode_name: String,
         subtitle_index: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        embedded_index: Option<u32>,
         url: String,
         #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
         headers: std::collections::HashMap<String, String>,

@@ -34,7 +34,8 @@ pub use error::{
 };
 pub use manifest::{
     HlsPlaylistKind, HlsResourceKind, MAX_M3U8_URLS, classify_hls_playlist, percent_encode,
-    rewrite_m3u8, rewrite_m3u8_with_typed_url_mapper, rewrite_m3u8_with_url_mapper,
+    rewrite_m3u8, rewrite_m3u8_with_limit_and_mapper, rewrite_m3u8_with_typed_url_mapper,
+    rewrite_m3u8_with_url_mapper,
 };
 pub use mpd::{MpdResourceKind, rewrite_mpd_with_url_mapper};
 pub use redirect::{ProxyResponse, send_with_redirect_validation_with_control_and_timeout};

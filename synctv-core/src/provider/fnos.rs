@@ -79,6 +79,8 @@ struct FnosTranscodeActionRequest<'a> {
     credential_owner_id: &'a str,
     server_id: &'a str,
     spec: &'a FnosTranscodeResource,
+    burn_subtitle: Option<u32>,
+    expired_url: Option<&'a str>,
     range_header: Option<&'a str>,
 }
 
@@ -543,6 +545,8 @@ impl FnosProvider {
     pub async fn get_resource(
         &self,
         request: super::StatefulPlaybackResourceRequest<'_>,
+        burn_subtitle: Option<u32>,
+        expired_url: Option<&str>,
     ) -> Result<super::PlaybackTransportAction, ProviderError> {
         let super::StatefulPlaybackResourceRequest {
             store,
@@ -599,6 +603,8 @@ impl FnosProvider {
                 spec,
             }) => {
                 self.transcode_resource_action(FnosTranscodeActionRequest {
+                    burn_subtitle,
+                    expired_url,
                     store,
                     session_repo,
                     versioned: &versioned,
@@ -635,6 +641,8 @@ impl FnosProvider {
                 }
                 FnosProxyResource::Transcode { spec } => {
                     self.transcode_resource_action(FnosTranscodeActionRequest {
+                        burn_subtitle,
+                        expired_url,
                         store,
                         session_repo,
                         versioned: &versioned,
@@ -806,6 +814,8 @@ impl FnosProvider {
         request: FnosTranscodeActionRequest<'_>,
     ) -> Result<super::PlaybackTransportAction, ProviderError> {
         let FnosTranscodeActionRequest {
+            burn_subtitle,
+            expired_url,
             store,
             session_repo: repo,
             versioned,
@@ -836,7 +846,29 @@ impl FnosProvider {
                 "FNOS transcode channels exceed PostgreSQL INTEGER".to_string(),
             )
         })?;
-        let lock_key = format!("lock:transcode:{}", versioned.version);
+        // The signed resource grants access to this file only. Resolve an index
+        // against this version's track list, never a client-supplied GUID.
+        let mut spec = spec.clone();
+        if let Some(index) = burn_subtitle {
+            let Some(PlaybackMetadata::Fnos(FnosPlaybackMetadata::Media(metadata))) =
+                &versioned.result.metadata
+            else {
+                return Err(ProviderError::NotFound);
+            };
+            if metadata.media_guid != spec.media_guid {
+                return Err(ProviderError::NotFound);
+            }
+            spec.subtitle_guid = burn_guid(&metadata.subtitle_tracks, index)?.to_owned();
+            spec.video_encoder = "h264".into();
+        }
+        let digest =
+            Sha256::digest(serde_json::to_vec(&spec).expect("serializable FNOS transcode"));
+        let key = format!(
+            "transcode:{}:{}",
+            versioned.version,
+            hex::encode(&digest[..16])
+        );
+        let lock_key = format!("lock:{key}");
         let _guard = store
             .lock(&lock_key, Duration::from_secs(30))
             .await
@@ -852,7 +884,7 @@ impl FnosProvider {
             matches!(
                 session.session,
                 ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode { .. })
-            ) && session.resource_version.as_deref() == Some(versioned.version.as_str())
+            ) && session.resource_key == key
         }) {
             let ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode {
                 server_id: active_server_id,
@@ -882,7 +914,10 @@ impl FnosProvider {
                 && subtitle_guid.as_deref() == non_empty_string(&spec.subtitle_guid).as_deref()
                 && *active_channels == channels
                 && *forced_sdr == spec.forced_sdr;
-            if same_spec {
+            // Compare under the per-spec lock. A concurrent request may have
+            // already replaced this URL; never retire its new session.
+            let manifest = client.resolve_media_url(play_link)?;
+            if same_spec && expired_url != Some(manifest.as_str()) {
                 let status = client
                     .media_command(
                         &token,
@@ -895,7 +930,7 @@ impl FnosProvider {
                     .await;
                 if status.is_ok() {
                     return super::playback_transport::transport_action_for_target_url(
-                        client.resolve_media_url(play_link)?,
+                        manifest,
                         FnosMediaClient::auth_headers(&token),
                         range_header,
                     );
@@ -936,7 +971,7 @@ impl FnosProvider {
                 playback_generation: playback_context.playback_generation,
                 provider_instance_name: versioned.result.provider_instance_name.clone(),
                 credential_owner_id: user_id,
-                resource_key: format!("transcode:{}", versioned.version),
+                resource_key: key,
                 resource_version: Some(versioned.version.clone()),
                 session: ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode {
                     server_id: server_id.to_string(),
@@ -989,6 +1024,9 @@ impl FnosProvider {
             .get(mode_name)
             .and_then(|info| info.subtitles.get(subtitle_index))
             .ok_or(ProviderError::NotFound)?;
+        if let Some(index) = embedded_track(subtitle) {
+            return embedded_text(subtitle, index).await;
+        }
         super::playback_transport::full_response_cache_action_for_target_url(
             subtitle.upstream_url().to_string(),
             subtitle.upstream_headers(),
@@ -1100,13 +1138,13 @@ impl FnosProvider {
         let stream = client.stream(&token, &play.media_guid, session_id).await?;
         let active_transcode = match (ctx.db, ctx.playback_generation(), ctx.room_id().copied()) {
             (Some(db), Some(generation), Some(room_id)) => {
-                ProviderPlaybackSessionRepository::new(db.clone())
+                let mut sessions=ProviderPlaybackSessionRepository::new(db.clone())
                     .active_for_generation(room_id, generation)
                     .await
                     .map_err(|error| ProviderError::Internal(error.to_string()))?
                     .into_iter()
-                    .find(|session| {
-                        matches!(
+                    .filter(|session| {
+                        session.resource_version.as_deref()==Some(session_id) && matches!(
                             &session.session,
                             ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode {
                                 server_id,
@@ -1115,7 +1153,7 @@ impl FnosProvider {
                             }) if server_id == &config.server_id && media_guid == &play.media_guid
                         )
                     })
-                    .and_then(|session| match session.session {
+                    .filter_map(|session| match session.session {
                         ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode {
                             play_link,
                             video_guid,
@@ -1133,7 +1171,15 @@ impl FnosProvider {
                             subtitle_guid,
                         )),
                         _ => None,
-                    })
+                    });
+                // Progress belongs to the room. With multiple representations we
+                // cannot attribute the shared position to one viewer's track.
+                let first = sessions.next();
+                if sessions.next().is_some() {
+                    None
+                } else {
+                    first
+                }
             }
             _ => None,
         };
@@ -1151,15 +1197,7 @@ impl FnosProvider {
             .or_else(|| stream.audio_streams.first());
         let subtitle_guid = active_transcode
             .as_ref()
-            .and_then(|active| active.5.clone())
-            .or_else(|| play.subtitle_guid.clone())
-            .or_else(|| {
-                stream
-                    .subtitle_streams
-                    .iter()
-                    .find(|track| track.is_default != 0)
-                    .and_then(|track| track.guid.clone())
-            });
+            .and_then(|active| active.5.clone());
         let resolution = active_transcode.as_ref().map_or_else(
             || {
                 video
@@ -1606,6 +1644,158 @@ fn paginate_media_items(
     (items, has_more)
 }
 
+fn burn_guid(tracks: &[FnosSubtitleTrackMetadata], index: u32) -> Result<&str, ProviderError> {
+    tracks
+        .get(index as usize)
+        .filter(|track| {
+            !track.external
+                && matches!(
+                    track
+                        .format
+                        .as_deref()
+                        .or(track.codec.as_deref())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "sup" | "pgs" | "hdmv_pgs_subtitle"
+                )
+        })
+        .and_then(|track| track.guid.as_deref())
+        .filter(|id| !id.is_empty())
+        .ok_or(ProviderError::NotFound)
+}
+
+fn embedded_track(subtitle: &PlaybackSubtitle) -> Option<u32> {
+    match &subtitle.provider {
+        PlaybackSubtitleProvider::Fnos(
+            PlaybackFnosSubtitle::Direct { embedded_index, .. }
+            | PlaybackFnosSubtitle::Proxy { embedded_index, .. },
+        ) => *embedded_index,
+        _ => None,
+    }
+}
+
+struct CachedText {
+    key: [u8; 32],
+    created: std::time::Instant,
+    body: Vec<u8>,
+}
+
+async fn embedded_text(
+    subtitle: &PlaybackSubtitle,
+    index: u32,
+) -> Result<super::PlaybackTransportAction, ProviderError> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Bound disk traffic and FFmpeg processes. Reauthorize even cache hits.
+    static LAST: tokio::sync::Mutex<Option<CachedText>> = tokio::sync::Mutex::const_new(None);
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let failed = |_| ProviderError::ApiError("FNOS text subtitle unavailable".into());
+    let body = tokio::time::timeout(Duration::from_secs(90), async {
+        let mut cache = LAST.lock().await;
+        let client = synctv_media_providers::provider_http_client_builder(
+            synctv_common::ssrf::SsrfGuard::strict_policy(),
+        )
+        .request_timeout(Duration::from_secs(85))
+        .build()
+        .map_err(failed)?;
+        let mut request = client.get(subtitle.upstream_url());
+        for (header, value) in subtitle.upstream_headers() {
+            request = request.header(header, value);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(failed)?
+            .error_for_status()
+            .map_err(failed)?;
+        if !matches!(response.status().as_u16(), 200 | 206) {
+            return Err(ProviderError::NotFound);
+        }
+        let key: [u8; 32] = Sha256::digest(format!(
+            "{}:{index}:{:?}:{:?}:{:?}",
+            subtitle.upstream_url(),
+            response.content_length(),
+            response.headers().get("etag"),
+            response.headers().get("last-modified")
+        ))
+        .into();
+        if let Some(old) = cache.as_ref()
+            && old.key == key
+            && old.created.elapsed() < Duration::from_secs(900)
+        {
+            return Ok(old.body.clone());
+        }
+        let io_err =
+            |_: std::io::Error| ProviderError::ApiError("FNOS subtitle extraction failed".into());
+        let mut child = tokio::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "pipe",
+                "-i",
+                "pipe:0",
+                "-map",
+                &format!("0:{index}"),
+                "-vn",
+                "-an",
+                "-dn",
+                "-c:s",
+                "srt",
+                "-fs",
+                "8388608",
+                "-f",
+                "srt",
+                "pipe:1",
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(io_err)?;
+        let mut input = child.stdin.take().expect("piped stdin");
+        let output = child.stdout.take().expect("piped stdout");
+        let mut body = Vec::new();
+        let send = async move {
+            while let Some(chunk) = response.chunk().await.map_err(failed)? {
+                input.write_all(&chunk).await.map_err(io_err)?;
+            }
+            Ok::<_, ProviderError>(())
+        };
+        let receive = async {
+            output
+                .take(LIMIT)
+                .read_to_end(&mut body)
+                .await
+                .map_err(io_err)?;
+            if body.is_empty() || body.len() >= LIMIT as usize {
+                return Err(ProviderError::NotFound);
+            }
+            Ok(())
+        };
+        tokio::try_join!(send, receive)?;
+        if !child.wait().await.map_err(io_err)?.success() {
+            return Err(ProviderError::NotFound);
+        }
+        *cache = Some(CachedText {
+            key,
+            created: std::time::Instant::now(),
+            body: body.clone(),
+        });
+        Ok(body)
+    })
+    .await
+    .map_err(|_| ProviderError::ApiError("FNOS subtitle extraction timed out".into()))??;
+    Ok(super::PlaybackTransportAction::DirectBody {
+        body,
+        content_type: "application/x-subrip; charset=utf-8".into(),
+        status: 200,
+    })
+}
+
 fn fnos_route_selection(
     proxy_mode: crate::models::PlaybackProxyMode,
 ) -> super::PlaybackRouteSelection {
@@ -1741,6 +1931,7 @@ fn mark_fnos_playback_resources(
                 format: subtitle.format.clone(),
                 p2p_swarm_id: subtitle.p2p_swarm_id.clone(),
                 provider: PlaybackSubtitleProvider::Fnos(PlaybackFnosSubtitle::Proxy {
+                    embedded_index: embedded_track(subtitle),
                     version: version.to_string(),
                     expires_at,
                     mode_name: mode_name.clone(),
@@ -2079,21 +2270,14 @@ impl MediaProvider for FnosProvider {
                                 audio.is_some_and(|audio| audio.is_default == 0)
                             });
                         }
-                        let subtitle_guid = stream
-                            .subtitle_streams
-                            .iter()
-                            .find(|subtitle| subtitle.is_default != 0)
-                            .and_then(|subtitle| subtitle.guid.clone())
-                            .unwrap_or_default();
                         let fallback_resolution = video
                             .resolution_type
                             .clone()
                             .filter(|value| !value.trim().is_empty())
                             .unwrap_or_else(|| format!("{}x{}", video.width, video.height));
-                        let video_encoder = video
-                            .codec_name
-                            .clone()
-                            .unwrap_or_else(|| "h264".to_string());
+                        // Keep the original file for direct play. Transcoded HLS must be
+                        // decodable even when a browser advertises partial HEVC support.
+                        let video_encoder = "h264".to_string();
                         let forced_sdr = video
                             .color_range_type
                             .as_deref()
@@ -2130,12 +2314,10 @@ impl MediaProvider for FnosProvider {
                                     audio_guid: audio
                                         .and_then(|audio| audio.guid.clone())
                                         .unwrap_or_default(),
-                                    subtitle_guid: subtitle_guid.clone(),
+                                    subtitle_guid: String::new(),
                                     channels: audio.map_or(2, |audio| audio.channels.max(1)),
                                     forced_sdr,
                                 };
-                                let descriptor = serde_json::to_string(&spec)
-                                    .expect("FNOS transcode resource is JSON serializable");
                                 medias.push(PlaybackMedia {
                                     name: audio_label.map_or_else(
                                         || format!("Transcode {resolution}"),
@@ -2143,13 +2325,14 @@ impl MediaProvider for FnosProvider {
                                     ),
                                     format: "hls".to_string(),
                                     expire_at: None,
-                                    metadata: None,
-                                    p2p_swarm_id: Some(fnos_swarm_id(
-                                        instance_name.as_deref(),
-                                        "media",
-                                        &config.server_id,
-                                        &format!("transcode:{descriptor}"),
-                                    )),
+                                    metadata: Some(crate::models::media::PlaybackMediaMetadata {
+                                        resolution: Some(resolution.clone()),
+                                        bitrate: i64::try_from(spec.bitrate).ok(),
+                                        codec: Some(video_encoder.clone()),
+                                        fps: None,
+                                    }),
+                                    // Burn selections change bytes for the same base URL.
+                                    p2p_swarm_id: None,
                                     provider: PlaybackMediaProvider::Fnos(
                                         PlaybackFnosMedia::TranscodeRefresh {
                                             credential_owner_id: owner.to_string(),
@@ -2170,16 +2353,43 @@ impl MediaProvider for FnosProvider {
                     .filter(|value| *value > 0);
                 let duration = duration_seconds
                     .map(|value| std::time::Duration::from_secs(value).as_secs_f64());
-                let subtitle_streams = stream
+                let mut subtitle_streams = stream
                     .subtitle_streams
                     .iter()
                     .filter(|subtitle| {
+                        let kind = subtitle
+                            .format
+                            .as_deref()
+                            .or(subtitle.codec_name.as_deref())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if matches!(
+                            kind.as_str(),
+                            "pgs" | "hdmv_pgs_subtitle" | "sup" | "vobsub" | "sub/idx"
+                        ) {
+                            return false;
+                        }
+                        if subtitle.is_external == 0
+                            && subtitle.extra_file == 0
+                            && (!matches!(
+                                kind.as_str(),
+                                "srt" | "subrip" | "ass" | "ssa" | "vtt" | "webvtt"
+                            ) || !subtitle.index.is_some_and(|i| i >= 0))
+                        {
+                            return false;
+                        }
                         subtitle
                             .guid
                             .as_deref()
                             .is_some_and(|guid| !guid.trim().is_empty())
                     })
                     .collect::<Vec<_>>();
+                subtitle_streams.sort_by_key(|track| {
+                    (
+                        track.is_external == 0 && track.extra_file == 0,
+                        track.is_default == 0,
+                    )
+                });
                 let default_subtitle_index = subtitle_streams
                     .iter()
                     .position(|subtitle| subtitle.is_default != 0);
@@ -2187,6 +2397,12 @@ impl MediaProvider for FnosProvider {
                     .into_iter()
                     .map(|subtitle| {
                         let guid = subtitle.guid.as_deref().expect("filtered subtitle guid");
+                        let embedded_index =
+                            if subtitle.is_external == 0 && subtitle.extra_file == 0 {
+                                subtitle.index.and_then(|i| u32::try_from(i).ok())
+                            } else {
+                                None
+                            };
                         PlaybackSubtitle {
                             name: subtitle
                                 .title
@@ -2194,11 +2410,15 @@ impl MediaProvider for FnosProvider {
                                 .filter(|value| !value.trim().is_empty())
                                 .unwrap_or_else(|| "Subtitle".to_string()),
                             language: subtitle.language.clone().unwrap_or_default(),
-                            format: subtitle
-                                .format
-                                .clone()
-                                .or_else(|| subtitle.codec_name.clone())
-                                .unwrap_or_default(),
+                            format: if embedded_index.is_some() {
+                                "srt".to_string()
+                            } else {
+                                subtitle
+                                    .format
+                                    .clone()
+                                    .or_else(|| subtitle.codec_name.clone())
+                                    .unwrap_or_default()
+                            },
                             p2p_swarm_id: Some(fnos_swarm_id(
                                 instance_name.as_deref(),
                                 "subtitle",
@@ -2207,7 +2427,12 @@ impl MediaProvider for FnosProvider {
                             )),
                             provider: PlaybackSubtitleProvider::Fnos(
                                 PlaybackFnosSubtitle::Direct {
-                                    url: client.subtitle_url(guid),
+                                    embedded_index,
+                                    url: if embedded_index.is_some() {
+                                        client.media_url(&play.media_guid, None)
+                                    } else {
+                                        client.subtitle_url(guid)
+                                    },
                                     headers: FnosMediaClient::auth_headers(&token),
                                     expire_at: None,
                                 },
@@ -2341,7 +2566,7 @@ impl MediaProvider for FnosProvider {
                                     language: track.language.clone(),
                                     codec: track.codec_name.clone(),
                                     format: track.format.clone(),
-                                    external: track.is_external != 0,
+                                    external: track.is_external != 0 || track.extra_file != 0,
                                     default: track.is_default != 0,
                                     forced: track.forced != 0,
                                 })
@@ -2427,7 +2652,7 @@ impl MediaProvider for FnosProvider {
         let result = super::cached_versioned_playback_or_fill(
             Self::NAME,
             &format!(
-                "playback:{owner}:{}:room:{}:{cache_key}:profile:{}:proxy:{}",
+                "playback:native1:{owner}:{}:room:{}:{cache_key}:profile:{}:proxy:{}",
                 config.server_id,
                 ctx.room_id
                     .map_or_else(|| "none".to_string(), |id| id.to_string()),
@@ -2791,6 +3016,7 @@ async fn discover_file_subtitles(
                     ),
                 )),
                 provider: PlaybackSubtitleProvider::Fnos(PlaybackFnosSubtitle::Direct {
+                    embedded_index: None,
                     url: FnosClient::webdav_file_url(&webdav, &file.path)?,
                     headers: headers.clone(),
                     expire_at: None,
@@ -3357,6 +3583,29 @@ impl DynamicPlaylistProvider for FnosProvider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn burn_only_accepts_in_file_pgs_tracks() {
+        use crate::models::FnosSubtitleTrackMetadata as Track;
+        let pgs = Track {
+            format: Some("SUP".into()),
+            guid: Some("sub".into()),
+            ..Track::default()
+        };
+        let external = Track {
+            external: true,
+            ..pgs.clone()
+        };
+        let text = Track {
+            format: Some("srt".into()),
+            ..pgs.clone()
+        };
+        let tracks = [pgs, external, text];
+        assert_eq!(super::burn_guid(&tracks, 0).ok(), Some("sub"));
+        for index in [1, 2, 3, u32::MAX] {
+            assert!(super::burn_guid(&tracks, index).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -3505,6 +3754,7 @@ mod tests {
                         format: "srt".to_string(),
                         p2p_swarm_id: None,
                         provider: PlaybackSubtitleProvider::Fnos(PlaybackFnosSubtitle::Direct {
+                            embedded_index: None,
                             url: "https://nas.example/subtitle.srt".to_string(),
                             headers: HashMap::from([(
                                 "Authorization".to_string(),

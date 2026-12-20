@@ -3682,7 +3682,7 @@ fn playback_media_to_proto(
         metadata: media
             .metadata
             .as_ref()
-            .map(playback_media_metadata_to_proto)
+            .map(|meta| playback_media_metadata_to_proto(meta, &media.provider))
             .transpose()?,
         p2p_delivery,
     })
@@ -3723,8 +3723,17 @@ fn playback_media_headers_for_proto(
 /// Convert models `PlaybackMediaMetadata` to proto `PlaybackMediaMetadata`
 fn playback_media_metadata_to_proto(
     metadata: &synctv_core::models::media::PlaybackMediaMetadata,
+    provider: &synctv_core::models::media::PlaybackMediaProvider,
 ) -> Result<synctv_proto::client::PlaybackMediaMetadata, crate::impls::ApiError> {
+    use synctv_core::models::{FnosProxyResource, PlaybackFnosMedia, PlaybackMediaProvider};
     Ok(synctv_proto::client::PlaybackMediaMetadata {
+        fnos_audio_guid: match provider {
+            PlaybackMediaProvider::Fnos(PlaybackFnosMedia::Proxy {
+                resource: FnosProxyResource::Transcode { spec },
+                ..
+            }) => Some(spec.audio_guid.clone()),
+            _ => None,
+        },
         resolution: metadata.resolution.clone(),
         bitrate: metadata.bitrate,
         codec: metadata.codec.clone(),

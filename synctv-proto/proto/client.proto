@@ -3286,7 +3286,8 @@ message PlaybackMediaMetadata {
 
   // Frame rate
   optional int32 fps = 4;
-
+  // Present only for selectable FNOS transcodes (empty if the video has no audio).
+  optional string fnos_audio_guid = 5;
 }
 
 // Subtitle information

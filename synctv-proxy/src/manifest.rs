@@ -117,7 +117,7 @@ where
     rewrite_m3u8_with_limit_and_mapper(m3u8, source_url, proxy_base, None, proxy_url_for_target)
 }
 
-fn rewrite_m3u8_with_limit_and_mapper<F>(
+pub fn rewrite_m3u8_with_limit_and_mapper<F>(
     m3u8: &str,
     source_url: &str,
     proxy_base: &str,
@@ -133,6 +133,7 @@ where
         ));
     }
 
+    let strict = max_urls.is_some();
     let max_urls = max_urls.unwrap_or(MAX_M3U8_URLS);
     let base = match url::Url::parse(source_url) {
         Ok(base) => Some(base),
@@ -160,6 +161,9 @@ where
                 &proxy_url_for_target,
             );
             url_count += count;
+            if strict && url_count > max_urls {
+                anyhow::bail!("HLS manifest exceeds {max_urls} URLs");
+            }
             output.push_str(&rewritten_line);
             next_uri_is_manifest = line.starts_with("#EXT-X-STREAM-INF:");
         } else {
@@ -169,6 +173,9 @@ where
             } else {
                 url_count += 1;
                 if url_count > max_urls {
+                    if strict {
+                        anyhow::bail!("HLS manifest exceeds {max_urls} URLs");
+                    }
                     tracing::warn!(
                         source_url = %source_url,
                         url_count = url_count,
@@ -520,4 +527,26 @@ mod typed_resource_tests {
         assert_eq!(classify_hls_playlist(vod), HlsPlaylistKind::VodMedia);
         assert_eq!(classify_hls_playlist(ended_live), HlsPlaylistKind::VodMedia);
     }
+}
+
+#[test]
+fn fnos_long_vod_keeps_every_segment_or_returns_an_error() {
+    let mut body = String::from("#EXTM3U\n");
+    for i in 0..1868 {
+        body.push_str(&format!("#EXTINF:4,\n{i}.ts\n"));
+    }
+    body.push_str("#EXT-X-ENDLIST\n");
+    let rewrite = |limit| {
+        rewrite_m3u8_with_limit_and_mapper(
+            &body,
+            "http://example.org/test.m3u8",
+            "/proxy",
+            Some(limit),
+            |_, url, _| url.to_owned(),
+        )
+    };
+    let output = rewrite(8192).unwrap();
+    assert_eq!(output.matches(".ts").count(), 1868);
+    assert!(output.contains("1867.ts"));
+    assert!(rewrite(1000).is_err());
 }

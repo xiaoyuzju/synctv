@@ -77,9 +77,9 @@ pub struct FnosMediaItem {
     pub ts: u64,
     #[serde(default)]
     pub duration: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fnos_number")]
     pub episode_number: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fnos_number")]
     pub season_number: u32,
     pub vote_average: Option<String>,
     pub overview: Option<String>,
@@ -155,9 +155,9 @@ pub struct FnosPlayItem {
     pub runtime: u64,
     #[serde(default)]
     pub duration: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fnos_number")]
     pub episode_number: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fnos_number")]
     pub season_number: u32,
 }
 
@@ -232,6 +232,9 @@ pub struct FnosAudioStream {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FnosSubtitleStream {
+    pub index: Option<i32>,
+    #[serde(default)]
+    pub extra_file: i32,
     pub guid: Option<String>,
     pub title: Option<String>,
     pub language: Option<String>,
@@ -293,11 +296,11 @@ pub struct FnosPlayResponse {
     pub video_guid: Option<String>,
     pub audio_guid: Option<String>,
     pub subtitle_guid: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fnos_number")]
     pub video_index: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fnos_number")]
     pub audio_index: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "fnos_number")]
     pub subtitle_index: u32,
     pub subtitle_link: Option<String>,
     pub non_fatal_errno: Option<i64>,
@@ -369,5 +372,23 @@ mod tests {
             "First Tide"
         );
         assert_eq!(item("Season", "", 2).display_title(), "S02");
+    }
+}
+
+// FNOS uses -1 for an absent number. Match the existing omitted-field default.
+fn fnos_number<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+    match i64::deserialize(de)? {
+        -1 => Ok(u32::default()),
+        value => u32::try_from(value).map_err(serde::de::Error::custom),
+    }
+}
+
+#[test]
+fn missing_fnos_indices_are_allowed_but_invalid_negative_values_are_not() {
+    for index in [-2, -1, 0, 1] {
+        let result = serde_json::from_value::<FnosPlayResponse>(
+            serde_json::json!({"play_link":"video", "subtitle_index":index}),
+        );
+        assert_eq!(result.is_ok(), index >= -1);
     }
 }
