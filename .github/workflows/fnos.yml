@@ -1,0 +1,69 @@
+name: SyncTV FNOS image
+
+on:
+  push:
+    branches: [fnos-native]
+
+concurrency:
+  group: synctv-fnos-image
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/xiaoyuzju/synctv-fnos
+  # Update this pin to release a new frontend together with the backend.
+  WEB_SHA: a9929625d5f599b9174d77648ab7f31e9bf904ab
+
+jobs:
+  publish:
+    if: github.repository == 'xiaoyuzju/synctv'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: server
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: xiaoyuzju/synctv-app
+          ref: ${{ env.WEB_SHA }}
+          path: client
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: 3.47.9
+          channel: stable
+      - name: Test and build the pinned Web UI
+        working-directory: client
+        run: |
+          flutter pub get
+          flutter test --no-pub test/fnos_playback_test.dart
+          flutter build web --no-pub --release --no-web-resources-cdn --wasm --no-wasm-dry-run
+          test -s build/web/main.dart.wasm
+          sha256sum build/web/main.dart.wasm
+          cp -a build/web/. ../server/synctv-web-ui/dist/
+      - name: Build and check the amd64 image
+        working-directory: server
+        run: |
+          docker build --platform linux/amd64 \
+            --build-arg SYNCTV_BUILD_FEATURES=web-ui,mimalloc \
+            --build-arg 'SYNCTV_CARGO_BUILD_ARGS=--locked --config=profile.release.lto=false --config=profile.release.codegen-units=32 --config=profile.release.opt-level=1 --config=profile.release.package.fdk-aac-sys.opt-level=2' \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "io.synctv.web.revision=$WEB_SHA" \
+            --label "io.synctv.web.sha256=$(sha256sum synctv-web-ui/dist/main.dart.wasm | cut -d' ' -f1)" \
+            -t "$IMAGE:sha-$GITHUB_SHA" .
+          docker run --rm --network none --user 99:100 "$IMAGE:sha-$GITHUB_SHA" --version
+          docker run --rm --network none --user 99:100 --entrypoint ffmpeg "$IMAGE:sha-$GITHUB_SHA" -version
+      - name: Push revision and rolling tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:fnos-native"
+          docker push "$IMAGE:fnos-native"
