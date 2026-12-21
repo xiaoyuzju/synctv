@@ -159,8 +159,28 @@ async fn fnos_resource(
         range: range_header(&headers).map_err(crate::http::error::map_api_error)?,
         head: method == Method::HEAD,
     };
+    // Untrusted client telemetry. Read only bounded numbers and log them only
+    // after the normal signed resource request succeeded.
+    let sample = if method == Method::HEAD {
+        headers
+            .get("x-synctv-playback")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| v.len() <= 96)
+            .and_then(|v| {
+                let values: [u32; 6] = v
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?
+                    .try_into()
+                    .ok()?;
+                Some((req.rid.clone(), req.uid.clone(), req.media_index, values))
+            })
+    } else {
+        None
+    };
     let state_for_stream = state.clone();
-    stream_http_response::<FnosResourceResponse, _>(
+    let response = stream_http_response::<FnosResourceResponse, _>(
         state,
         request_meta,
         method,
@@ -176,7 +196,18 @@ async fn fnos_resource(
             .boxed()
         },
     )
-    .await
+    .await?;
+    if response.status().is_success()
+        && let Some((
+            room,
+            viewer,
+            quality,
+            [height, position_ms, buffer_ms, stalls, stall_ms, dropped],
+        )) = sample
+    {
+        tracing::info!(%room,%viewer,quality,height,position_ms,buffer_ms,stalls,stall_ms,dropped,"FNOS player sample");
+    }
+    Ok(response)
 }
 
 #[cfg_attr(

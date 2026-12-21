@@ -15,7 +15,7 @@ permissions:
 env:
   IMAGE: ghcr.io/xiaoyuzju/synctv-fnos
   # Update this pin to release a new frontend together with the backend.
-  WEB_SHA: 615b740ce55aaee9c6d14948343920a1befada18
+  WEB_SHA: 043e5907b32d1dc0d1d679e703c5ef34e6e9c8cd
 
 jobs:
   publish:

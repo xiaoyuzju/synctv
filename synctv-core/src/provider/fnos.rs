@@ -73,6 +73,7 @@ pub struct FnosProvider {
 }
 
 struct FnosTranscodeActionRequest<'a> {
+    viewer: &'a str,
     store: Option<&'a Arc<dyn super::ProviderStore>>,
     session_repo: &'a ProviderPlaybackSessionRepository,
     versioned: &'a super::VersionedPlayback,
@@ -542,9 +543,20 @@ impl FnosProvider {
             .collect()
     }
 
+    // The media API stores relative play links; the proxy sees absolute URLs.
+    pub fn transcode_activity_key(version: &str, link: &str) -> String {
+        let path = link.split('?').next().unwrap_or(link);
+        let dir = path.rsplit('/').nth(1).unwrap_or_default();
+        format!(
+            "fnos:watch:{version}:{}",
+            hex::encode(Sha256::digest(dir.as_bytes()))
+        )
+    }
+
     pub async fn get_resource(
         &self,
         request: super::StatefulPlaybackResourceRequest<'_>,
+        viewer: &str,
         burn_subtitle: Option<u32>,
         expired_url: Option<&str>,
     ) -> Result<super::PlaybackTransportAction, ProviderError> {
@@ -603,6 +615,7 @@ impl FnosProvider {
                 spec,
             }) => {
                 self.transcode_resource_action(FnosTranscodeActionRequest {
+                    viewer,
                     burn_subtitle,
                     expired_url,
                     store,
@@ -641,6 +654,7 @@ impl FnosProvider {
                 }
                 FnosProxyResource::Transcode { spec } => {
                     self.transcode_resource_action(FnosTranscodeActionRequest {
+                        viewer,
                         burn_subtitle,
                         expired_url,
                         store,
@@ -814,6 +828,7 @@ impl FnosProvider {
         request: FnosTranscodeActionRequest<'_>,
     ) -> Result<super::PlaybackTransportAction, ProviderError> {
         let FnosTranscodeActionRequest {
+            viewer,
             burn_subtitle,
             expired_url,
             store,
@@ -861,8 +876,9 @@ impl FnosProvider {
             spec.subtitle_guid = burn_guid(&metadata.subtitle_tracks, index)?.to_owned();
             spec.video_encoder = "h264".into();
         }
-        let digest =
-            Sha256::digest(serde_json::to_vec(&spec).expect("serializable FNOS transcode"));
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(viewer, &spec)).expect("serializable FNOS transcode"),
+        );
         let key = format!(
             "transcode:{}:{}",
             versioned.version,
@@ -1136,15 +1152,18 @@ impl FnosProvider {
             .play_info(&token, item_guid, media_guid.as_deref())
             .await?;
         let stream = client.stream(&token, &play.media_guid, session_id).await?;
-        let active_transcode = match (ctx.db, ctx.playback_generation(), ctx.room_id().copied()) {
-            (Some(db), Some(generation), Some(room_id)) => {
-                let mut sessions=ProviderPlaybackSessionRepository::new(db.clone())
-                    .active_for_generation(room_id, generation)
-                    .await
-                    .map_err(|error| ProviderError::Internal(error.to_string()))?
-                    .into_iter()
-                    .filter(|session| {
-                        session.resource_version.as_deref()==Some(session_id) && matches!(
+        let mut active_transcodes = Vec::new();
+        if let (Some(db), Some(generation), Some(room_id)) =
+            (ctx.db, ctx.playback_generation(), ctx.room_id().copied())
+        {
+            let sessions = ProviderPlaybackSessionRepository::new(db.clone())
+                .active_for_generation(room_id, generation)
+                .await
+                .map_err(|error| ProviderError::Internal(error.to_string()))?
+                .into_iter()
+                .filter(|session| {
+                    session.resource_version.as_deref() == Some(session_id)
+                        && matches!(
                             &session.session,
                             ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode {
                                 server_id,
@@ -1152,37 +1171,44 @@ impl FnosProvider {
                                 ..
                             }) if server_id == &config.server_id && media_guid == &play.media_guid
                         )
-                    })
-                    .filter_map(|session| match session.session {
-                        ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode {
-                            play_link,
-                            video_guid,
-                            resolution,
-                            bitrate,
-                            audio_guid,
-                            subtitle_guid,
-                            ..
-                        }) => Some((
-                            play_link,
-                            video_guid,
-                            resolution,
-                            u64::try_from(bitrate).ok().unwrap_or(0),
-                            audio_guid,
-                            subtitle_guid,
-                        )),
-                        _ => None,
-                    });
-                // Progress belongs to the room. With multiple representations we
-                // cannot attribute the shared position to one viewer's track.
-                let first = sessions.next();
-                if sessions.next().is_some() {
-                    None
-                } else {
-                    first
+                })
+                .filter_map(|session| match session.session {
+                    ProviderPlaybackSession::Fnos(FnosPlaybackSession::Transcode {
+                        play_link,
+                        video_guid,
+                        resolution,
+                        bitrate,
+                        audio_guid,
+                        subtitle_guid,
+                        ..
+                    }) => Some((
+                        play_link,
+                        video_guid,
+                        resolution,
+                        u64::try_from(bitrate).ok().unwrap_or(0),
+                        audio_guid,
+                        subtitle_guid,
+                    )),
+                    _ => None,
+                });
+            // FNOS expires each play_link independently. Report the same room
+            // position to every recently requested rendition, including when
+            // two viewers have different audio, quality or burned subtitles.
+            for active in sessions {
+                if let Some(store) = &ctx.store
+                    && matches!(
+                        store
+                            .get_raw(&Self::transcode_activity_key(session_id, &active.0))
+                            .await,
+                        Ok(None)
+                    )
+                {
+                    continue;
                 }
+                active_transcodes.push(active);
             }
-            _ => None,
-        };
+        }
+        let active_transcode = active_transcodes.pop();
         let video = stream.video_stream.as_ref();
         let audio = stream
             .audio_streams
@@ -1247,7 +1273,20 @@ impl FnosProvider {
             duration,
             play_link: active_transcode.map(|active| active.0),
         };
-        client.record_playback(&token, &request).await?;
+        let mut result = client.record_playback(&token, &request).await;
+        for (link, video, resolution, bitrate, audio, subtitle) in active_transcodes {
+            let record = FnosPlayRecordRequest {
+                play_link: Some(link),
+                video_guid: video,
+                resolution,
+                bitrate,
+                audio_guid: audio.unwrap_or_default(),
+                subtitle_guid: subtitle,
+                ..request.clone()
+            };
+            result = result.and(client.record_playback(&token, &record).await);
+        }
+        result?;
         Ok(())
     }
 

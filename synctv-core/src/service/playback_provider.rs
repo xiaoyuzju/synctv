@@ -1078,6 +1078,7 @@ impl FnosPlaybackProviderService {
         version: &str,
         mode_name: &str,
         media_index: usize,
+        viewer: &str,
         burn_subtitle: Option<u32>,
         expired_url: Option<&str>,
         range: Option<&str>,
@@ -1100,6 +1101,7 @@ impl FnosPlaybackProviderService {
                     request_context: request_control,
                     range_header: range,
                 },
+                viewer,
                 burn_subtitle,
                 expired_url,
             )
